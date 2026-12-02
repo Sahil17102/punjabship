@@ -1,9 +1,11 @@
 import {
+  Autocomplete,
   CardContent,
   CircularProgress,
   Divider,
   Grid,
   Stack,
+  TextField,
   ToggleButton,
   ToggleButtonGroup,
   Typography,
@@ -22,11 +24,29 @@ import {
   useAvailableCouriersMutation,
   useB2BRateQuotesMutation,
 } from '../../hooks/Integrations/useCouriers'
-import { usePaymentOptions } from '../../hooks/usePaymentOptions'
 import { usePincodeLookup } from '../../hooks/User/usePincodeLookup'
 import { defaultLogo } from '../../utils/constants'
+import { COUNTRY_OPTIONS } from '../../utils/countries'
 
 type ShipmentType = 'b2b' | 'b2c'
+
+const INTERNATIONAL_COUNTRIES = COUNTRY_OPTIONS.filter((country) => country.code !== 'IN')
+
+const destinationPostalCodeRule = (countryCode: string) => {
+  if (countryCode === 'CA') {
+    return {
+      value: /^[ABCEGHJKLMNPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] ?\d[ABCEGHJ-NPRSTV-Z]\d$/,
+      message: 'Enter the full Canadian postal code, e.g. A0A 1B0',
+    }
+  }
+  if (countryCode === 'US') {
+    return { value: /^\d{5}(?:[ -]\d{4})?$/, message: 'Enter a valid US ZIP code' }
+  }
+  return {
+    value: /^[A-Za-z0-9][A-Za-z0-9 -]{1,10}[A-Za-z0-9]$/,
+    message: 'Enter a valid postal / ZIP code',
+  }
+}
 
 type RateCalculatorBox = {
   lengthCm: number
@@ -183,7 +203,6 @@ export function RateCalculator() {
   const [availableB2CCouriers, setAvailableB2CCouriers] = useState<any[]>([])
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [availableB2BQuotes, setAvailableB2BQuotes] = useState<any[]>([])
-  const { data: paymentOptions } = usePaymentOptions()
 
   const methods = useForm({
     mode: 'onBlur',
@@ -191,10 +210,11 @@ export function RateCalculator() {
       pickupPincode: '',
       pickupCity: '',
       pickupState: '',
+      deliveryCountryCode: '',
       deliveryPincode: '',
       deliveryCity: '',
       deliveryState: '',
-      paymentType: 'cod',
+      paymentType: 'prepaid',
       length: '',
       breadth: '',
       height: '',
@@ -219,18 +239,10 @@ export function RateCalculator() {
   } = methods
 
   const pickupPincode = watch('pickupPincode')
-  const deliveryPincode = watch('deliveryPincode')
+  const deliveryCountryCode = watch('deliveryCountryCode')
 
   // ✅ Single hook handles both lookups
   const loadingPickup = usePincodeLookup(pickupPincode, 'pickup', setValue, setError, clearErrors)
-  const loadingDelivery = usePincodeLookup(
-    deliveryPincode,
-    'delivery',
-    setValue,
-    setError,
-    clearErrors,
-  )
-
   // ✅ Submit
   const visibleCouriers = shipmentType === 'b2b' ? availableB2BQuotes : availableB2CCouriers
   const isPending = shipmentType === 'b2b' ? isFetchingB2B : isFetchingB2C
@@ -271,7 +283,11 @@ export function RateCalculator() {
 
       const payload = {
         pickupPincode: formData.pickupPincode,
+        pickupCountryCode: 'IN',
         deliveryPincode: formData.deliveryPincode,
+        deliveryCountryCode: formData.deliveryCountryCode,
+        deliveryCity: formData.deliveryCity,
+        deliveryState: formData.deliveryState,
         // Send actual declared weight; backend computes volumetric and final billable weight.
         weight: actualWeightGrams,
         cod: formData.paymentType === 'cod' ? Math.max(orderAmountValue, 1) : 0,
@@ -320,25 +336,6 @@ export function RateCalculator() {
     setAvailableB2BQuotes([])
   }, [shipmentType])
 
-  // Set default payment type based on enabled options
-  useEffect(() => {
-    if (paymentOptions) {
-      const currentPaymentType = methods.watch('paymentType')
-      const isCurrentEnabled =
-        (currentPaymentType === 'cod' && paymentOptions.codEnabled) ||
-        (currentPaymentType === 'prepaid' && paymentOptions.prepaidEnabled)
-
-      if (!isCurrentEnabled) {
-        // Set to first available option
-        if (paymentOptions.codEnabled) {
-          methods.setValue('paymentType', 'cod')
-        } else if (paymentOptions.prepaidEnabled) {
-          methods.setValue('paymentType', 'prepaid')
-        }
-      }
-    }
-  }, [paymentOptions, methods])
-
   return (
     <Stack>
       <FormProvider {...methods}>
@@ -355,7 +352,10 @@ export function RateCalculator() {
           }}
         >
           <Typography variant="h5" gutterBottom sx={{ fontWeight: 700 }}>
-            Rate Calculator
+            International Rate Calculator
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            Calculate export rates from India to an international destination.
           </Typography>
 
           {/* Tabs */}
@@ -372,7 +372,7 @@ export function RateCalculator() {
 
           {/* Pickup Section */}
           <Grid container spacing={2}>
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
                 label="Pickup Pincode"
                 {...register('pickupPincode', {
@@ -387,7 +387,7 @@ export function RateCalculator() {
                 fullWidth
               />
             </Grid>
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
                 label="Pickup City"
                 {...register('pickupCity')}
@@ -396,7 +396,7 @@ export function RateCalculator() {
                 postfix={loadingPickup ? <CircularProgress size={16} /> : null}
               />
             </Grid>
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
                 label="Pickup State"
                 {...register('pickupState')}
@@ -407,37 +407,76 @@ export function RateCalculator() {
             </Grid>
 
             {/* Delivery Section */}
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
+              <Controller
+                name="deliveryCountryCode"
+                control={methods.control}
+                rules={{ required: 'Destination country is required' }}
+                render={({ field, fieldState }) => (
+                  <Autocomplete
+                    options={INTERNATIONAL_COUNTRIES}
+                    value={
+                      INTERNATIONAL_COUNTRIES.find((country) => country.code === field.value) ||
+                      null
+                    }
+                    onChange={(_event, option) => {
+                      field.onChange(option?.code || '')
+                      setValue('deliveryPincode', '')
+                      setValue('deliveryCity', '')
+                      setValue('deliveryState', '')
+                      setAvailableB2CCouriers([])
+                      setAvailableB2BQuotes([])
+                    }}
+                    autoHighlight
+                    getOptionLabel={(option) => `${option.name} (${option.code})`}
+                    isOptionEqualToValue={(option, value) => option.code === value.code}
+                    renderInput={(params) => (
+                      <TextField
+                        {...params}
+                        label="Destination Country"
+                        required
+                        error={!!fieldState.error}
+                        helperText={fieldState.error?.message || 'International destinations only'}
+                      />
+                    )}
+                  />
+                )}
+              />
+            </Grid>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
-                label="Delivery Pincode"
+                label="Delivery Postal / ZIP Code"
                 {...register('deliveryPincode', {
-                  required: 'Delivery pincode is required',
-                  pattern: {
-                    value: /^[1-9][0-9]{5}$/,
-                    message: 'Enter valid 6-digit pincode',
-                  },
+                  required: 'Delivery postal / ZIP code is required',
+                  validate: (value) =>
+                    !deliveryCountryCode ||
+                    destinationPostalCodeRule(deliveryCountryCode).value.test(
+                      String(value).trim().toUpperCase(),
+                    ) ||
+                    destinationPostalCodeRule(deliveryCountryCode).message,
                 })}
+                onChange={(event) =>
+                  setValue('deliveryPincode', event.target.value.toUpperCase().slice(0, 12), {
+                    shouldValidate: true,
+                  })
+                }
                 error={!!errors.deliveryPincode}
                 helperText={errors.deliveryPincode?.message as string}
                 fullWidth
               />
             </Grid>
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
                 label="Delivery City"
                 {...register('deliveryCity')}
                 fullWidth
-                disabled
-                postfix={loadingDelivery ? <CircularProgress size={16} /> : null}
               />
             </Grid>
-            <Grid size={4}>
+            <Grid size={{ xs: 12, md: 4 }}>
               <CustomInput
-                label="Delivery State"
+                label="Delivery State / Province"
                 {...register('deliveryState')}
                 fullWidth
-                disabled
-                postfix={loadingDelivery ? <CircularProgress size={16} /> : null}
               />
             </Grid>
           </Grid>
@@ -466,8 +505,7 @@ export function RateCalculator() {
                       if (newValue !== null) field.onChange(newValue)
                     }}
                   >
-                    {(!paymentOptions || paymentOptions.prepaidEnabled) && (
-                      <ToggleButton
+                    <ToggleButton
                         value="prepaid"
                         sx={{
                           px: 3,
@@ -491,38 +529,8 @@ export function RateCalculator() {
                           },
                         }}
                       >
-                        Prepaid
-                      </ToggleButton>
-                    )}
-
-                    {(!paymentOptions || paymentOptions.codEnabled) && (
-                      <ToggleButton
-                        value="cod"
-                        sx={{
-                          px: 3,
-                          py: 1,
-                          mx: 1,
-                          borderRadius: '10px !important',
-                          textTransform: 'none',
-                          fontWeight: 500,
-                          fontSize: '0.95rem',
-                          color: '#6B7280',
-                          border: '1px solid #E2E8F0',
-                          transition: 'all 0.25s ease',
-                          '&.Mui-selected': {
-                            background: BRAND_GREEN,
-                            color: '#FFFFFF',
-                            transform: 'scale(1.05)',
-                          },
-                          '&:hover': {
-                            borderColor: BRAND_GREEN,
-                            color: '#0877C9',
-                          },
-                        }}
-                      >
-                        COD
-                      </ToggleButton>
-                    )}
+                      Prepaid (International)
+                    </ToggleButton>
                   </ToggleButtonGroup>
 
                   {fieldState?.error && (
