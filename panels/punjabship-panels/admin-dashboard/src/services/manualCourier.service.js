@@ -12,13 +12,22 @@ export const createManualCourier = async (payload) =>
 export const updateManualCourier = async (id, payload) =>
   (await api.patch(`/admin/manual-couriers/${id}`, payload)).data.data
 
-export const replaceManualCourierPincodes = async (id, pincodes) =>
-  (await api.put(`/admin/manual-couriers/${id}/pincodes`, { pincodes })).data.data
+export const replaceManualCourierPincodes = async (id, postalCodes) =>
+  (await api.put(`/admin/manual-couriers/${id}/pincodes`, { postalCodes })).data.data
 
-export const importManualCourierPincodes = async (id, file, mode = 'append') => {
+export const getManualCourierPostalOptions = async (params = {}) => {
+  const query = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') query.set(key, String(value))
+  })
+  return (await api.get(`/admin/zones/postal-options?${query.toString()}`)).data
+}
+
+export const importManualCourierPincodes = async (id, file, mode = 'append', country = 'India') => {
   const body = new FormData()
   body.append('file', file)
   body.append('mode', mode)
+  body.append('country', country)
   return (
     await api.post(`/admin/manual-couriers/${id}/pincodes/import`, body, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -26,8 +35,12 @@ export const importManualCourierPincodes = async (id, file, mode = 'append') => 
   ).data
 }
 
-export const removeManualCourierPincode = async (id, pincode) =>
-  (await api.delete(`/admin/manual-couriers/${id}/pincodes/${pincode}`)).data
+export const removeManualCourierPincode = async (id, entry) =>
+  (
+    await api.delete(
+      `/admin/manual-couriers/${id}/pincodes/${entry.countryCode}/${encodeURIComponent(entry.pincode)}`,
+    )
+  ).data
 
 export const getManualShipmentStats = async () =>
   (await api.get('/admin/manual-couriers/shipments/stats')).data.data

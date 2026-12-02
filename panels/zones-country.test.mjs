@@ -56,6 +56,27 @@ test('B2C and B2B zones persist domestic and international countries', { timeout
   assert.equal(login.response.status, 200)
   const token = login.payload.accessToken
 
+  const manualCoverage = await request(`${baseUrl}/api/admin/manual-couriers/manual-punjabship/pincodes`, {
+    token,
+    method: 'PUT',
+    body: {
+      postalCodes: [
+        { country: 'India', countryCode: 'IN', pincode: '110001' },
+        { country: 'India', countryCode: 'IN', pincode: '141001' },
+        { country: 'Canada', countryCode: 'CA', pincode: 'A0A' },
+        { country: 'Canada', countryCode: 'CA', pincode: 'K1A' },
+        { country: 'United States', countryCode: 'US', pincode: '10001' },
+        { country: 'France', countryCode: 'FR', pincode: '75001' },
+        { country: 'Australia', countryCode: 'AU', pincode: '2000' },
+      ],
+    },
+  })
+  assert.equal(manualCoverage.response.status, 200)
+  assert.deepEqual(
+    manualCoverage.payload.data.coverageCountries,
+    ['India', 'Canada', 'United States', 'France', 'Australia'],
+  )
+
   const b2c = await request(`${baseUrl}/api/admin/zones`, {
     token,
     method: 'POST',
@@ -120,6 +141,27 @@ test('B2C and B2B zones persist domestic and international countries', { timeout
   assert.equal(postalOptions.response.status, 200)
   assert.equal(postalOptions.payload.data[0].pincode, 'A0A')
   assert.equal(postalOptions.payload.data[0].country, 'Canada')
+
+  const canadaManualCoverage = await request(
+    `${baseUrl}/api/admin/manual-couriers/manual-punjabship?country=Canada&pincodeLimit=20`,
+    { token },
+  )
+  assert.equal(canadaManualCoverage.response.status, 200)
+  assert.deepEqual(canadaManualCoverage.payload.data.pincodes.map((item) => item.pincode), ['A0A', 'K1A'])
+
+  const unconfiguredCountryQuote = await request(`${baseUrl}/api/couriers/available-to-user`, {
+    method: 'POST',
+    body: {
+      origin: '141001', destination: 'SW1A 1AA',
+      pickupCountryCode: 'IN', deliveryCountryCode: 'GB',
+      shipment_type: 'b2c', payment_type: 'prepaid', weight: 500, order_amount: 2000,
+    },
+  })
+  assert.equal(unconfiguredCountryQuote.response.status, 200)
+  assert.equal(
+    unconfiguredCountryQuote.payload.data.some((courier) => courier.name === 'PunjabShip Manual'),
+    false,
+  )
 
   const uniqueIndiaPostalOption = await request(`${baseUrl}/api/admin/zones/postal-options?country=India&states=TELANGANA&search=500005&limit=10`, { token })
   assert.equal(uniqueIndiaPostalOption.response.status, 200)

@@ -69,6 +69,9 @@ const globalPostalData = (() => {
 const globalPostalRows = Array.isArray(globalPostalData.rows) ? globalPostalData.rows : []
 const globalPostalCountries = globalPostalData.countries || {}
 const globalPostalCodeTypes = globalPostalData.postalCodeTypes || {}
+const globalPostalSelectionKeys = new Set(globalPostalRows.map((row) => (
+  `${row[0]}::${String(row[1] || '').replace(/\s+/g, '').toUpperCase()}`
+)))
 
 const hashPassword = (password) => {
   const salt = randomBytes(16).toString('hex')
@@ -1246,15 +1249,55 @@ const markKycDocuments = (kyc, status) => {
 const normalizePincodes = (values) => Array.from(new Set((Array.isArray(values) ? values : [])
   .map((value) => String(value || '').replace(/\D/g, '').slice(0, 6))
   .filter((value) => /^[1-9]\d{5}$/.test(value))))
+const normalizeManualCourierPostalCodes = (values, fallbackCountry = 'India') => {
+  const unique = new Map()
+  for (const value of Array.isArray(values) ? values : []) {
+    const item = typeof value === 'object' && value !== null
+      ? value
+      : { country: fallbackCountry, pincode: value }
+    const country = String(item.country || fallbackCountry).trim()
+    const countryCode = normalizeCountryCode(item.countryCode || serviceabilityCountryCode(country))
+    const pincode = String(item.pincode || item.postalCode || '').trim().toUpperCase()
+    const isKnownPostalSelection = globalPostalSelectionKeys.has(`${countryCode}::${pincode.replace(/\s+/g, '')}`)
+    if (!country || !/^[A-Z]{2}$/.test(countryCode) || (!postalCodeIsValid(countryCode, pincode) && !isKnownPostalSelection)) continue
+    const key = `${countryCode}::${normalizedPostalValue(pincode)}`
+    unique.set(key, {
+      country: countryNameFromCode(countryCode) || country,
+      countryCode,
+      pincode,
+      city: String(item.city || '').trim(),
+      state: String(item.state || '').trim(),
+    })
+  }
+  return [...unique.values()]
+}
+const courierPostalCodes = (courier) => {
+  if (courier.pincodeScope === 'all_india') {
+    const excluded = new Set(normalizePincodes(courier.excludedPincodes))
+    return serviceabilityLocations()
+      .filter((item) => !excluded.has(item.pincode))
+      .map((item) => ({ ...item, country: 'India', countryCode: 'IN' }))
+  }
+  if (Array.isArray(courier.postalCodes)) {
+    return normalizeManualCourierPostalCodes(courier.postalCodes)
+  }
+  return normalizePincodes(courier.pincodes).map((pincode) => ({
+    country: 'India', countryCode: 'IN', pincode, city: '', state: '',
+  }))
+}
 const courierShipmentCount = (courier) => state.manualShipments.filter((item) => item.manualCourierId === courier.id).length
 const courierPincodes = (courier) => courier.pincodeScope === 'all_india'
   ? serviceabilityLocations().map((item) => item.pincode).filter((item) => !(courier.excludedPincodes || []).includes(item))
   : normalizePincodes(courier.pincodes)
 const manualCourierRow = (courier) => ({
   ...courier,
+  postalCodes: courier.pincodeScope === 'all_india' ? [] : courierPostalCodes(courier),
+  coverageCountries: courier.pincodeScope === 'all_india'
+    ? ['India']
+    : [...new Set(courierPostalCodes(courier).map((item) => item.country))],
   pincodeCount: courier.pincodeScope === 'all_india'
     ? new Set(getSeededServiceabilityLocations().map((item) => item.pincode).filter((value) => !(courier.excludedPincodes || []).includes(value))).size
-    : normalizePincodes(courier.pincodes).length,
+    : courierPostalCodes(courier).length,
   shipmentCount: courierShipmentCount(courier),
 })
 
@@ -1486,11 +1529,17 @@ const courierSupportsRoute = (courier, origin, destination, shipmentType, paymen
   const originCountry = normalizeCountryCode(originCountryCode)
   const destinationCountry = normalizeCountryCode(destinationCountryCode)
   if (originCountry !== 'IN' || destinationCountry !== 'IN') {
-    return originCountry === 'IN' && postalCodeIsValid(destinationCountry, destination) && Boolean(zoneForCountry(shipmentType, destinationCountry, destination))
+    const configuredDestination = courierPostalCodes(courier).some((selection) =>
+      postalSelectionMatches(selection, destinationCountry, destination))
+    return originCountry === 'IN' &&
+      postalCodeIsValid(destinationCountry, destination) &&
+      configuredDestination &&
+      Boolean(zoneForCountry(shipmentType, destinationCountry, destination))
   }
   if (courier.pincodeScope === 'all_india') return Boolean(officeForPincode(origin) && officeForPincode(destination))
-  const covered = new Set(normalizePincodes(courier.pincodes))
-  return covered.has(String(origin)) && covered.has(String(destination))
+  const coverage = courierPostalCodes(courier)
+  return coverage.some((selection) => postalSelectionMatches(selection, 'IN', origin)) &&
+    coverage.some((selection) => postalSelectionMatches(selection, 'IN', destination))
 }
 const calculateB2cFreight = (rate, zoneName, weightKg) => {
   const slab = rate.zone_slabs?.[zoneName]?.forward?.[0]
@@ -2622,13 +2671,14 @@ http.createServer(async (req, res) => {
       if (!displayName || !code) return send({ success: false, message: 'Courier name and internal code are required.' }, 400)
       if (state.manualCouriers.some((item) => item.code === code)) return send({ success: false, message: 'A courier with this internal code already exists.' }, 409)
       if (!Number.isFinite(minWeightKg) || !Number.isFinite(maxWeightKg) || minWeightKg <= 0 || maxWeightKg < minWeightKg) return send({ success: false, message: 'Enter a valid minimum and maximum weight.' }, 400)
-      const pincodes = normalizePincodes(body.pincodes)
+      const postalCodes = normalizeManualCourierPostalCodes(body.postalCodes || body.pincodes)
       const courier = {
         id: `manual-${randomUUID()}`, courierId: Math.max(DEFAULT_MANUAL_COURIER_ID, ...state.manualCouriers.map((item) => Number(item.courierId) || 0)) + 1,
         code, displayName, serviceProvider: 'manual', supportsB2c: Boolean(body.supportsB2c),
         supportsB2b: Boolean(body.supportsB2b), supportsPrepaid: Boolean(body.supportsPrepaid),
         supportsCod: Boolean(body.supportsCod), minWeightKg, maxWeightKg,
-        isEnabled: body.isEnabled !== false, pincodeScope: pincodes.length ? 'selected' : 'all_india', pincodes,
+        isEnabled: body.isEnabled !== false, pincodeScope: postalCodes.length ? 'selected' : 'all_india',
+        postalCodes, pincodes: postalCodes.filter((item) => item.countryCode === 'IN').map((item) => item.pincode),
         createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       }
       if (!courier.supportsB2c && !courier.supportsB2b) return send({ success: false, message: 'Enable B2C, B2B, or both.' }, 400)
@@ -2725,10 +2775,15 @@ http.createServer(async (req, res) => {
       if (!courier) return send({ success: false, message: 'Manual courier not found.' }, 404)
       const page = Math.max(1, Number(requestUrl.searchParams.get('pincodePage') || 1))
       const limit = Math.min(500, Math.max(1, Number(requestUrl.searchParams.get('pincodeLimit') || 100)))
-      const search = String(requestUrl.searchParams.get('pincodeSearch') || '').trim()
-      const pincodes = courierPincodes(courier).filter((item) => !search || item.includes(search))
+      const search = String(requestUrl.searchParams.get('pincodeSearch') || '').trim().toLowerCase()
+      const country = String(requestUrl.searchParams.get('country') || '').trim()
+      const countryCode = country ? serviceabilityCountryCode(country) : ''
+      const postalCodes = courierPostalCodes(courier).filter((item) => (
+        (!countryCode || item.countryCode === countryCode) &&
+        (!search || `${item.pincode} ${item.city} ${item.state} ${item.country}`.toLowerCase().includes(search))
+      ))
       const start = (page - 1) * limit
-      return send({ success: true, data: { ...manualCourierRow(courier), pincodes: pincodes.slice(start, start + limit).map((pincode) => ({ id: `${courier.id}-${pincode}`, pincode })), pincodePage: page, pincodeLimit: limit, pincodeTotal: pincodes.length, pincodeTotalPages: Math.max(1, Math.ceil(pincodes.length / limit)) } })
+      return send({ success: true, data: { ...manualCourierRow(courier), pincodes: postalCodes.slice(start, start + limit).map((item) => ({ ...item, id: `${courier.id}-${item.countryCode}-${encodeURIComponent(item.pincode)}` })), pincodePage: page, pincodeLimit: limit, pincodeTotal: postalCodes.length, pincodeTotalPages: Math.max(1, Math.ceil(postalCodes.length / limit)) } })
     }
     if (manualCourierMatch && req.method === 'PATCH') {
       if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
@@ -2748,20 +2803,52 @@ http.createServer(async (req, res) => {
       if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
       const courier = state.manualCouriers.find((item) => item.id === manualPincodesMatch[1])
       if (!courier) return send({ success: false, message: 'Manual courier not found.' }, 404)
-      courier.pincodeScope = 'selected'; courier.pincodes = normalizePincodes(body.pincodes); courier.excludedPincodes = []; courier.updatedAt = new Date().toISOString(); save()
-      return send({ success: true, data: manualCourierRow(courier), message: 'Pincode coverage replaced.' })
+      const postalCodes = normalizeManualCourierPostalCodes(body.postalCodes || body.pincodes)
+      courier.pincodeScope = 'selected'
+      courier.postalCodes = postalCodes
+      courier.pincodes = postalCodes.filter((item) => item.countryCode === 'IN').map((item) => item.pincode)
+      courier.excludedPincodes = []
+      courier.updatedAt = new Date().toISOString(); save()
+      return send({ success: true, data: manualCourierRow(courier), message: 'Country and postal-code coverage replaced.' })
     }
     const manualPincodeImportMatch = path.match(/^\/api\/admin\/manual-couriers\/([^/]+)\/pincodes\/import$/)
     if (manualPincodeImportMatch && req.method === 'POST') {
       if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
       const courier = state.manualCouriers.find((item) => item.id === manualPincodeImportMatch[1])
       if (!courier) return send({ success: false, message: 'Manual courier not found.' }, 404)
-      const imported = normalizePincodes(String(body.file?.buffer || body.file || '').match(/[1-9]\d{5}/g) || [])
+      const country = String(body.country || 'India').trim()
+      const countryCode = serviceabilityCountryCode(country)
+      if (!countryCode) return send({ success: false, message: 'Select a supported country before importing postal codes.' }, 400)
+      const imported = String(body.file?.buffer || body.file || '')
+        .split(/[\r\n,;]+/)
+        .map((value) => value.trim().replace(/^['"]|['"]$/g, '').toUpperCase())
+        .filter((value) => postalCodeIsValid(countryCode, value))
+        .map((pincode) => ({ country, countryCode, pincode }))
+      const existing = courierPostalCodes(courier)
       courier.pincodeScope = 'selected'
       courier.excludedPincodes = []
-      courier.pincodes = String(body.mode || 'append') === 'replace' ? imported : normalizePincodes([...(courier.pincodes || []), ...imported])
+      courier.postalCodes = normalizeManualCourierPostalCodes(
+        String(body.mode || 'append') === 'replace' ? imported : [...existing, ...imported],
+      )
+      courier.pincodes = courier.postalCodes.filter((item) => item.countryCode === 'IN').map((item) => item.pincode)
       courier.updatedAt = new Date().toISOString(); save()
       return send({ success: true, data: manualCourierRow(courier), message: `${imported.length} pincodes imported.` })
+    }
+    const manualPostalCodeDeleteMatch = path.match(/^\/api\/admin\/manual-couriers\/([^/]+)\/pincodes\/([A-Z]{2})\/([^/]+)$/i)
+    if (manualPostalCodeDeleteMatch && req.method === 'DELETE') {
+      if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
+      const courier = state.manualCouriers.find((item) => item.id === manualPostalCodeDeleteMatch[1])
+      if (!courier) return send({ success: false, message: 'Manual courier not found.' }, 404)
+      const countryCode = normalizeCountryCode(manualPostalCodeDeleteMatch[2])
+      const pincode = decodeURIComponent(manualPostalCodeDeleteMatch[3]).trim().toUpperCase()
+      courier.pincodeScope = 'selected'
+      courier.postalCodes = courierPostalCodes(courier).filter((item) => !(
+        item.countryCode === countryCode && normalizedPostalValue(item.pincode) === normalizedPostalValue(pincode)
+      ))
+      courier.pincodes = courier.postalCodes.filter((item) => item.countryCode === 'IN').map((item) => item.pincode)
+      courier.excludedPincodes = []
+      courier.updatedAt = new Date().toISOString(); save()
+      return send({ success: true, message: 'Postal code removed.' })
     }
     const manualPincodeDeleteMatch = path.match(/^\/api\/admin\/manual-couriers\/([^/]+)\/pincodes\/([1-9]\d{5})$/)
     if (manualPincodeDeleteMatch && req.method === 'DELETE') {
@@ -2769,7 +2856,12 @@ http.createServer(async (req, res) => {
       const courier = state.manualCouriers.find((item) => item.id === manualPincodeDeleteMatch[1])
       if (!courier) return send({ success: false, message: 'Manual courier not found.' }, 404)
       if (courier.pincodeScope === 'all_india') courier.excludedPincodes = normalizePincodes([...(courier.excludedPincodes || []), manualPincodeDeleteMatch[2]])
-      else courier.pincodes = normalizePincodes(courier.pincodes).filter((item) => item !== manualPincodeDeleteMatch[2])
+      else {
+        courier.postalCodes = courierPostalCodes(courier).filter((item) => !(
+          item.countryCode === 'IN' && item.pincode === manualPincodeDeleteMatch[2]
+        ))
+        courier.pincodes = courier.postalCodes.filter((item) => item.countryCode === 'IN').map((item) => item.pincode)
+      }
       save()
       return send({ success: true, message: 'Pincode removed.' })
     }

@@ -46,7 +46,6 @@ import {
   Tbody,
   Td,
   Text,
-  Textarea,
   Th,
   Thead,
   Tooltip,
@@ -55,11 +54,14 @@ import {
   useToast,
   VStack,
 } from '@chakra-ui/react'
+import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
+import { COUNTRY_OPTIONS } from 'constants/countries'
 import {
   createManualCourier,
   getManualCourier,
+  getManualCourierPostalOptions,
   getManualCouriers,
   importManualCourierPincodes,
   removeManualCourierPincode,
@@ -77,18 +79,13 @@ const emptyForm = {
   minWeightKg: '0.5',
   maxWeightKg: '30',
   isEnabled: true,
-  pincodes: '',
+  postalCodes: [],
 }
 
-const parsePincodes = (value) =>
-  Array.from(
-    new Set(
-      String(value || '')
-        .split(/[\s,;]+/)
-        .map((entry) => entry.replace(/\D/g, '').slice(0, 6))
-        .filter((entry) => entry.length === 6),
-    ),
-  )
+const postalKey = (item) =>
+  `${String(item.countryCode || item.country || '').toUpperCase()}::${String(item.pincode || '')
+    .replace(/\s+/g, '')
+    .toUpperCase()}`
 
 const Metric = ({ label, value }) => (
   <Stat border="1px solid" borderColor="gray.200" bg="white" p={4} borderRadius="md">
@@ -114,8 +111,48 @@ export default function ManualCouriers() {
   const [detailLoading, setDetailLoading] = useState(false)
   const [coveragePage, setCoveragePage] = useState(1)
   const [coverageSearch, setCoverageSearch] = useState('')
+  const [detailCountry, setDetailCountry] = useState('India')
   const [form, setForm] = useState(emptyForm)
+  const [coverageCountry, setCoverageCountry] = useState('India')
+  const [postalSearch, setPostalSearch] = useState('')
+  const [postalPage, setPostalPage] = useState(1)
+  const [coverageTouched, setCoverageTouched] = useState(false)
   const [importMode, setImportMode] = useState('append')
+
+  const { data: postalOptions = { data: [], total: 0, totalPages: 1 }, isFetching: postalLoading } = useQuery({
+    queryKey: ['manual-courier-postal-options', coverageCountry, postalSearch, postalPage],
+    queryFn: () => getManualCourierPostalOptions({
+      country: coverageCountry,
+      search: postalSearch,
+      page: postalPage,
+      limit: 50,
+    }),
+    enabled: editor.isOpen && Boolean(coverageCountry),
+    staleTime: 5 * 60 * 1000,
+  })
+
+  const selectedPostalKeys = useMemo(
+    () => new Set((form.postalCodes || []).map(postalKey)),
+    [form.postalCodes],
+  )
+
+  const togglePostalCode = (location, checked) => {
+    const normalized = {
+      country: location.country || coverageCountry,
+      countryCode: location.countryCode,
+      pincode: String(location.pincode || '').trim().toUpperCase(),
+      city: location.city || '',
+      state: location.state || '',
+    }
+    const key = postalKey(normalized)
+    setCoverageTouched(true)
+    setForm((current) => ({
+      ...current,
+      postalCodes: checked
+        ? [...(current.postalCodes || []).filter((item) => postalKey(item) !== key), normalized]
+        : (current.postalCodes || []).filter((item) => postalKey(item) !== key),
+    }))
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -161,6 +198,10 @@ export default function ManualCouriers() {
   const openCreate = () => {
     setEditing(null)
     setForm(emptyForm)
+    setCoverageCountry('India')
+    setPostalSearch('')
+    setPostalPage(1)
+    setCoverageTouched(false)
     editor.onOpen()
   }
 
@@ -171,8 +212,12 @@ export default function ManualCouriers() {
       ...row,
       minWeightKg: String(row.minWeightKg),
       maxWeightKg: String(row.maxWeightKg),
-      pincodes: '',
+      postalCodes: Array.isArray(row.postalCodes) ? row.postalCodes : [],
     })
+    setCoverageCountry(row.coverageCountries?.[0] || 'India')
+    setPostalSearch('')
+    setPostalPage(1)
+    setCoverageTouched(false)
     editor.onOpen()
   }
 
@@ -181,9 +226,11 @@ export default function ManualCouriers() {
     setDetailLoading(true)
     setCoveragePage(1)
     setCoverageSearch('')
+    const country = row.coverageCountries?.[0] || 'India'
+    setDetailCountry(country)
     detailDrawer.onOpen()
     try {
-      setDetail(await getManualCourier(row.id, { pincodePage: 1, pincodeLimit: 100 }))
+      setDetail(await getManualCourier(row.id, { pincodePage: 1, pincodeLimit: 100, country }))
     } catch (error) {
       toast({ title: 'Could not load courier coverage', status: 'error' })
     } finally {
@@ -191,7 +238,7 @@ export default function ManualCouriers() {
     }
   }
 
-  const loadCoverage = async (page = coveragePage, search = coverageSearch) => {
+  const loadCoverage = async (page = coveragePage, search = coverageSearch, country = detailCountry) => {
     if (!detail?.id) return
     setDetailLoading(true)
     try {
@@ -199,6 +246,7 @@ export default function ManualCouriers() {
         pincodePage: page,
         pincodeLimit: 100,
         pincodeSearch: search.trim(),
+        country,
       })
       setCoveragePage(page)
       setDetail(next)
@@ -226,18 +274,22 @@ export default function ManualCouriers() {
       toast({ title: 'Enable prepaid, COD, or both', status: 'warning' })
       return
     }
+    if (!editing && !(form.postalCodes || []).length) {
+      toast({ title: 'Select at least one country postal code', status: 'warning' })
+      return
+    }
     const payload = {
       ...form,
       minWeightKg: Number(form.minWeightKg),
       maxWeightKg: Number(form.maxWeightKg),
-      pincodes: parsePincodes(form.pincodes),
+      postalCodes: form.postalCodes || [],
     }
     setSaving(true)
     try {
       if (editing) {
         await updateManualCourier(editing.id, payload)
-        if (payload.pincodes.length) {
-          await replaceManualCourierPincodes(editing.id, payload.pincodes)
+        if (coverageTouched) {
+          await replaceManualCourierPincodes(editing.id, payload.postalCodes)
         }
       } else {
         await createManualCourier(payload)
@@ -260,11 +312,11 @@ export default function ManualCouriers() {
     if (!detail || !file) return
     setSaving(true)
     try {
-      const response = await importManualCourierPincodes(detail.id, file, importMode)
+      const response = await importManualCourierPincodes(detail.id, file, importMode, detailCountry)
       toast({ title: response.message || 'Pincodes imported', status: 'success' })
       setCoveragePage(1)
       setCoverageSearch('')
-      setDetail(await getManualCourier(detail.id, { pincodePage: 1, pincodeLimit: 100 }))
+      setDetail(await getManualCourier(detail.id, { pincodePage: 1, pincodeLimit: 100, country: detailCountry }))
       await load()
     } catch (error) {
       toast({
@@ -498,17 +550,76 @@ export default function ManualCouriers() {
                 </HStack>
               </GridItem>
               <GridItem colSpan={{ base: 1, md: 2 }}>
-                <FormControl>
-                  <FormLabel>
-                    Pincodes {editing ? '(replace only when provided)' : ''}
-                  </FormLabel>
-                  <Textarea
-                    value={form.pincodes}
-                    onChange={(event) => setForm({ ...form, pincodes: event.target.value })}
-                    placeholder="110001, 110002, 110003"
-                    minH="110px"
+                <VStack align="stretch" spacing={3} border="1px solid" borderColor="gray.200" borderRadius="md" p={4}>
+                  <Box>
+                    <Text fontWeight="700">Country and postal-code coverage</Text>
+                    <Text color="gray.500" fontSize="sm">
+                      Select a country first, then tick only the postal codes this courier serves.
+                    </Text>
+                  </Box>
+                  <FormControl isRequired>
+                    <FormLabel>Country to browse</FormLabel>
+                    <Select
+                      value={coverageCountry}
+                      onChange={(event) => {
+                        setCoverageCountry(event.target.value)
+                        setPostalSearch('')
+                        setPostalPage(1)
+                      }}
+                    >
+                      {COUNTRY_OPTIONS.map((country) => (
+                        <option key={country.value} value={country.value}>{country.label}</option>
+                      ))}
+                    </Select>
+                  </FormControl>
+                  <Input
+                    value={postalSearch}
+                    onChange={(event) => {
+                      setPostalSearch(event.target.value)
+                      setPostalPage(1)
+                    }}
+                    placeholder="Search postal code, city or state"
                   />
-                </FormControl>
+                  <Text fontSize="sm" fontWeight="600">
+                    {(form.postalCodes || []).length} postal codes selected across{' '}
+                    {new Set((form.postalCodes || []).map((item) => item.country)).size} countries
+                  </Text>
+                  <Box border="1px solid" borderColor="gray.200" borderRadius="md" maxH="260px" overflowY="auto">
+                    {postalLoading ? (
+                      <Flex justify="center" p={6}><Spinner /></Flex>
+                    ) : postalOptions.data?.length ? (
+                      postalOptions.data.map((location) => (
+                        <Checkbox
+                          key={postalKey(location)}
+                          display="flex"
+                          width="100%"
+                          px={3}
+                          py={2}
+                          borderBottom="1px solid"
+                          borderColor="gray.100"
+                          isChecked={selectedPostalKeys.has(postalKey(location))}
+                          onChange={(event) => togglePostalCode(location, event.target.checked)}
+                        >
+                          <Text as="span" fontFamily="mono" fontWeight="700">{location.pincode}</Text>
+                          <Text as="span" color="gray.600">
+                            {' '}— {[location.city, location.state, location.country].filter(Boolean).join(', ')}
+                          </Text>
+                        </Checkbox>
+                      ))
+                    ) : (
+                      <Text p={5} color="gray.500">No postal codes found for this country/search.</Text>
+                    )}
+                  </Box>
+                  <Flex justify="space-between" align="center">
+                    <Button size="sm" isDisabled={postalPage <= 1} onClick={() => setPostalPage((page) => Math.max(1, page - 1))}>
+                      Previous
+                    </Button>
+                    <Text fontSize="sm">Page {postalPage} of {postalOptions.totalPages || 1}</Text>
+                    <Button size="sm" isDisabled={postalPage >= Number(postalOptions.totalPages || 1)} onClick={() => setPostalPage((page) => page + 1)}>
+                      Next
+                    </Button>
+                  </Flex>
+                </VStack>
               </GridItem>
               <GridItem colSpan={{ base: 1, md: 2 }}>
                 <Flex justify="space-between" align="center">
@@ -537,7 +648,7 @@ export default function ManualCouriers() {
         <DrawerOverlay />
         <DrawerContent>
           <DrawerCloseButton />
-          <DrawerHeader>Pincode coverage</DrawerHeader>
+          <DrawerHeader>Country and postal-code coverage</DrawerHeader>
           <DrawerBody>
             {detailLoading ? (
               <Spinner />
@@ -548,10 +659,27 @@ export default function ManualCouriers() {
                     {detail.displayName}
                   </Text>
                   <Text color="gray.500" fontSize="sm">
-                    Both pickup and destination pincodes must be in this coverage list.
+                    Manual courier booking is offered only for the configured destination country and postal code.
                   </Text>
                 </Box>
                 <Divider />
+                <FormControl>
+                  <FormLabel>Country to view</FormLabel>
+                  <Select
+                    value={detailCountry}
+                    onChange={(event) => {
+                      const country = event.target.value
+                      setDetailCountry(country)
+                      setCoveragePage(1)
+                      setCoverageSearch('')
+                      loadCoverage(1, '', country)
+                    }}
+                  >
+                    {(detail.coverageCountries || ['India']).map((country) => (
+                      <option key={country} value={country}>{country}</option>
+                    ))}
+                  </Select>
+                </FormControl>
                 <InputGroup>
                   <InputLeftElement pointerEvents="none">
                     <SearchIcon color="gray.400" />
@@ -562,7 +690,7 @@ export default function ManualCouriers() {
                     onKeyDown={(event) => {
                       if (event.key === 'Enter') loadCoverage(1, coverageSearch)
                     }}
-                    placeholder="Search pincode"
+                    placeholder="Search postal code, city or state"
                   />
                   <InputRightElement>
                     <IconButton
@@ -575,7 +703,7 @@ export default function ManualCouriers() {
                   </InputRightElement>
                 </InputGroup>
                 <Box>
-                  <FormLabel>Import CSV</FormLabel>
+                  <FormLabel>Import {detailCountry} postal codes (CSV)</FormLabel>
                   <HStack align="stretch">
                     <Select
                       maxW="130px"
@@ -595,7 +723,7 @@ export default function ManualCouriers() {
                   </HStack>
                 </Box>
                 <Text fontSize="sm" fontWeight="600">
-                  {Number(detail.pincodeTotal || 0).toLocaleString('en-IN')} serviceable pincodes
+                  {Number(detail.pincodeTotal || 0).toLocaleString('en-IN')} serviceable postal codes in {detailCountry}
                 </Text>
                 <Box border="1px solid" borderColor="gray.200" borderRadius="md" maxH="55vh" overflowY="auto">
                   {detail.pincodes.map((entry) => (
@@ -608,7 +736,12 @@ export default function ManualCouriers() {
                       borderBottom="1px solid"
                       borderColor="gray.100"
                     >
-                      <Text fontFamily="mono">{entry.pincode}</Text>
+                      <Box>
+                        <Text fontFamily="mono" fontWeight="600">{entry.pincode}</Text>
+                        <Text fontSize="xs" color="gray.500">
+                          {[entry.city, entry.state, entry.country].filter(Boolean).join(', ')}
+                        </Text>
+                      </Box>
                       <Tooltip label="Remove pincode">
                         <IconButton
                           aria-label="Remove pincode"
@@ -617,7 +750,7 @@ export default function ManualCouriers() {
                           colorScheme="red"
                           icon={<DeleteIcon />}
                           onClick={async () => {
-                            await removeManualCourierPincode(detail.id, entry.pincode)
+                            await removeManualCourierPincode(detail.id, entry)
                             await loadCoverage(coveragePage, coverageSearch)
                             await load()
                           }}
