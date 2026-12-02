@@ -51,6 +51,22 @@ services:
         sync: false
       - key: SMECOURIER_TIMEOUT_MS
         value: 60000
+      - key: DASHMESH_API_BASE_URL
+        value: https://api.dashmeshexpress.com
+      - key: DASHMESH_ACCOUNT_CODE
+        sync: false
+      - key: DASHMESH_USERNAME
+        sync: false
+      - key: DASHMESH_PASSWORD
+        sync: false
+      - key: DASHMESH_SERVICE
+        value: DHL_EXP
+      - key: DASHMESH_GOODS_TYPE
+        value: NDox
+      - key: DASHMESH_PACKAGE_TYPE
+        value: PACKAGE
+      - key: DASHMESH_CURRENCY
+        value: INR
 
   - type: web
     name: punjabship

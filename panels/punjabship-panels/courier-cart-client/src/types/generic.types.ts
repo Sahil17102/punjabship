@@ -143,6 +143,7 @@ export interface B2COrder {
     | 'flightgo'
     | 'dilliking'
     | 'm5c'
+    | 'dashmesh'
   pincode: string
 
   // Product info

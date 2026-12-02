@@ -85,7 +85,7 @@ export type B2BFormData = {
   courierCost?: number | null // Estimated courier cost from serviceability (what platform pays courier)
   forwardCharges?: number
   otherCharges?: number
-  integrationType?: 'delhivery' | 'ekart' | 'shadowfax' | 'xpressbees' | 'amazon' | 'indiapost' | 'icarry' | 'm5c'
+  integrationType?: 'delhivery' | 'ekart' | 'shadowfax' | 'xpressbees' | 'amazon' | 'indiapost' | 'icarry' | 'm5c' | 'dashmesh'
   amazonRequestToken?: string | null
   amazonRateId?: string | null
   amazonServiceId?: string | null

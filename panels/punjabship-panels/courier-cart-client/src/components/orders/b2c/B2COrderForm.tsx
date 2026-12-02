@@ -111,6 +111,7 @@ export type B2CFormData = {
     | 'flightgo'
     | 'dilliking'
     | 'm5c'
+    | 'dashmesh'
   pickupAddress?: string
   pickupGSTNumber?: string
   pickupLocationPOCName?: string

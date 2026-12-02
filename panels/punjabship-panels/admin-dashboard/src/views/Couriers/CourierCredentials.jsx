@@ -16,7 +16,7 @@ import {
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link as RouterLink } from 'react-router-dom'
-import { fetchSMECourierStatus, saveSMECourierCredentials, fetchSkylinkStatus, saveSkylinkCredentials, fetchFlightGoStatus, saveFlightGoCredentials, fetchDillikingStatus, saveDillikingCredentials, fetchM5CStatus, saveM5CCredentials } from 'services/order.service'
+import { fetchSMECourierStatus, saveSMECourierCredentials, fetchSkylinkStatus, saveSkylinkCredentials, fetchFlightGoStatus, saveFlightGoCredentials, fetchDillikingStatus, saveDillikingCredentials, fetchM5CStatus, saveM5CCredentials, fetchDashmeshStatus, saveDashmeshCredentials } from 'services/order.service'
 import {
   useBookDelhiveryLtlLastMileAppointment,
   useCancelDelhiveryLtlPickupRequest,
@@ -69,6 +69,9 @@ const CourierCredentials = () => {
   const [m5cStatus, setM5CStatus] = useState(null)
   const [m5cSaving, setM5CSaving] = useState(false)
   const [m5cCredentials, setM5CCredentials] = useState({ accountCode: '', username: '', password: '', accessKey: '', kycType: 'GST Number', kycNumber: '', goodsDescription: 'NDox', currencyCode: 'INR' })
+  const [dashmeshStatus, setDashmeshStatus] = useState(null)
+  const [dashmeshSaving, setDashmeshSaving] = useState(false)
+  const [dashmeshCredentials, setDashmeshCredentials] = useState({ accountCode: '', username: '', password: '', defaultService: 'DHL_EXP', goodsType: 'NDox', packageType: 'PACKAGE', currencyCode: 'INR', termsOfSale: 'CIF', reasonForExport: 'GIFT', dutyTax: 'DDU', csbType: 'CSB 4' })
   const bookDelhiveryLtlLastMileAppointment = useBookDelhiveryLtlLastMileAppointment()
   const cancelDelhiveryLtlPickupRequest = useCancelDelhiveryLtlPickupRequest()
   const cancelDelhiveryLtlShipment = useCancelDelhiveryLtlShipment()
@@ -104,6 +107,10 @@ const CourierCredentials = () => {
       setM5CStatus(status)
       setM5CCredentials((current) => ({ ...current, ...(status.settings || {}) }))
     }).catch(() => setM5CStatus({ configured: false }))
+    fetchDashmeshStatus().then((status) => {
+      setDashmeshStatus(status)
+      setDashmeshCredentials((current) => ({ ...current, ...(status.settings || {}) }))
+    }).catch(() => setDashmeshStatus({ configured: false }))
   }, [])
 
   const handleSaveSMECredentials = async () => {
@@ -197,6 +204,23 @@ const CourierCredentials = () => {
     } catch (saveError) {
       toast({ title: saveError?.response?.data?.message || 'Could not save M5C credentials', status: 'error' })
     } finally { setM5CSaving(false) }
+  }
+  const handleSaveDashmeshCredentials = async () => {
+    if ((!dashmeshCredentials.accountCode.trim() || !dashmeshCredentials.username.trim() || !dashmeshCredentials.password) && !dashmeshStatus?.configured) {
+      toast({ title: 'Enter the Dashmesh account code, API username and password', status: 'warning' }); return
+    }
+    setDashmeshSaving(true)
+    try {
+      const response = await saveDashmeshCredentials(dashmeshCredentials)
+      const status = await fetchDashmeshStatus()
+      setDashmeshStatus(status)
+      queryClient.invalidateQueries({ queryKey: ['serviceProviders'] })
+      queryClient.invalidateQueries({ queryKey: ['couriers'] })
+      setDashmeshCredentials((current) => ({ ...current, password: '', ...(status.settings || {}) }))
+      toast({ title: response?.message || 'Dashmesh Express credentials verified and saved', status: 'success' })
+    } catch (saveError) {
+      toast({ title: saveError?.response?.data?.message || 'Could not save Dashmesh Express credentials', status: 'error' })
+    } finally { setDashmeshSaving(false) }
   }
   const loginDelhiveryLtl = useLoginDelhiveryLtl()
   const logoutDelhiveryLtl = useLogoutDelhiveryLtl()
@@ -1456,6 +1480,33 @@ const CourierCredentials = () => {
             {m5cStatus?.services?.length > 0 && <Text fontSize="xs" color="gray.600">Live services: {m5cStatus.services.map((service) => `${service.Code} - ${service.Name}`).join(', ')}</Text>}
             {m5cStatus?.note && <Text fontSize="xs" color="gray.600">{m5cStatus.note}</Text>}
             <Flex gap={3} flexWrap="wrap"><Button colorScheme="blue" onClick={handleSaveM5CCredentials} isLoading={m5cSaving}>Verify &amp; Save M5C Credentials</Button><Button as={RouterLink} to="/admin/pricing/b2c" variant="outline">B2C Rates</Button><Button as={RouterLink} to="/admin/pricing/b2b" variant="outline">B2B Rates</Button></Flex>
+          </VStack>
+        </Box>
+        <Box borderWidth="1px" borderRadius="lg" p={5} minW="320px" flex="1" maxW="520px" mb={{ base: 4, md: 0 }}>
+          <VStack spacing={3} align="stretch">
+            <Flex justify="space-between" align="center">
+              <Text fontWeight="semibold">Dashmesh Express</Text>
+              <Badge colorScheme={dashmeshStatus?.bookingReady ? 'green' : 'gray'}>{dashmeshStatus?.status || 'Setup needed'}</Badge>
+            </Flex>
+            <Text fontSize="sm" color="gray.600">Live Dashmesh services, DHL OTP, international AWB booking and tracking. Credentials and seller KYC stay on the PunjabShip server.</Text>
+            <Flex gap={3} flexWrap="wrap">
+              <FormControl flex="1"><FormLabel>Account code</FormLabel><Input autoComplete="off" value={dashmeshCredentials.accountCode} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, accountCode: event.target.value }))} placeholder={dashmeshStatus?.configured ? 'Configured; enter only to change' : 'Dashmesh account code'} /></FormControl>
+              <FormControl flex="1"><FormLabel>API username</FormLabel><Input autoComplete="off" value={dashmeshCredentials.username} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, username: event.target.value }))} placeholder={dashmeshStatus?.configured ? 'Configured; enter only to change' : 'Dashmesh API username'} /></FormControl>
+            </Flex>
+            <FormControl><FormLabel>Password {dashmeshStatus?.configured ? '(blank keeps saved password)' : ''}</FormLabel><Input type="password" autoComplete="new-password" value={dashmeshCredentials.password} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, password: event.target.value }))} placeholder={dashmeshStatus?.configured ? 'Saved securely; never displayed' : 'Dashmesh API password'} /></FormControl>
+            <Flex gap={3} flexWrap="wrap">
+              <FormControl flex="1"><FormLabel>Default service</FormLabel><Input value={dashmeshCredentials.defaultService} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, defaultService: event.target.value }))} placeholder="DHL_EXP" /></FormControl>
+              <FormControl flex="1"><FormLabel>Goods type</FormLabel><Select value={dashmeshCredentials.goodsType} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, goodsType: event.target.value }))}><option value="NDox">NDox</option><option value="Dox">Dox</option></Select></FormControl>
+            </Flex>
+            <Flex gap={3} flexWrap="wrap">
+              <FormControl flex="1"><FormLabel>Terms of sale</FormLabel><Select value={dashmeshCredentials.termsOfSale} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, termsOfSale: event.target.value }))}><option value="CIF">CIF</option><option value="FOB">FOB</option></Select></FormControl>
+              <FormControl flex="1"><FormLabel>Duty/tax</FormLabel><Select value={dashmeshCredentials.dutyTax} onChange={(event) => setDashmeshCredentials((current) => ({ ...current, dutyTax: event.target.value }))}><option value="DDU">DDU</option><option value="DDP">DDP</option></Select></FormControl>
+            </Flex>
+            <Text fontSize="xs" color="gray.600">Dashmesh documents no rate API. Selling prices come from PunjabShip B2C/B2B rate cards; available service codes are loaded live from the connected Dashmesh account.</Text>
+            {dashmeshStatus?.services?.length > 0 && <Text fontSize="xs" color="gray.600">Live services: {dashmeshStatus.services.map((service) => `${service.code}${service.network ? ` (${service.network})` : ''}`).join(', ')}</Text>}
+            {dashmeshStatus?.countryCount > 0 && <Text fontSize="xs" color="gray.600">Supported country records: {dashmeshStatus.countryCount}</Text>}
+            {dashmeshStatus?.note && <Text fontSize="xs" color="gray.600">{dashmeshStatus.note}</Text>}
+            <Flex gap={3} flexWrap="wrap"><Button colorScheme="blue" onClick={handleSaveDashmeshCredentials} isLoading={dashmeshSaving}>Verify &amp; Save Dashmesh Credentials</Button><Button as={RouterLink} to="/admin/pricing/b2c" variant="outline">B2C Rates</Button><Button as={RouterLink} to="/admin/pricing/b2b" variant="outline">B2B Rates</Button></Flex>
           </VStack>
         </Box>
         <Box borderWidth="1px" borderRadius="lg" p={5} minW="320px" flex="1" maxW="520px" mb={{ base: 4, md: 0 }}>

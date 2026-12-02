@@ -86,6 +86,16 @@ export async function saveM5CCredentials(credentials) {
   return response.data
 }
 
+export async function fetchDashmeshStatus() {
+  const response = await api.get('/admin/integrations/dashmesh/status')
+  return response.data?.data || response.data
+}
+
+export async function saveDashmeshCredentials(credentials) {
+  const response = await api.post('/admin/integrations/dashmesh/credentials', credentials)
+  return response.data
+}
+
 export async function fetchBulkTracking(awbs = []) {
   try {
     const cleaned = awbs.map((awb) => String(awb || '').trim()).filter(Boolean)

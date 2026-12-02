@@ -18,6 +18,7 @@ import { createSkylinkClient, validateSkylinkOrder } from './skylink.mjs'
 import { createFlightGoClient, validateFlightGoOrder } from './flightgo.mjs'
 import { createDillikingClient, dillikingCountryName, dillikingServicesForCountry, mapDillikingTracking, validateDillikingOrder } from './dilliking.mjs'
 import { createM5CClient } from './m5c.mjs'
+import { createDashmeshClient, mapDashmeshTracking } from './dashmesh.mjs'
 import { documentWeightKg } from './order-documents.mjs'
 import { createStateStore } from './state-store.mjs'
 import { isMailConfigured, mailStatus, sendOtpEmail, sendPasswordResetEmail } from './mailer.mjs'
@@ -57,6 +58,7 @@ const skylinkCourier = createSkylinkClient()
 const flightGoCourier = createFlightGoClient()
 const dillikingCourier = createDillikingClient()
 const m5cCourier = createM5CClient()
+const dashmeshCourier = createDashmeshClient()
 const otpRequestAttempts = new Map()
 const globalPostalData = (() => {
   try {
@@ -114,6 +116,7 @@ const SKYLINK_SERVICE_CATALOG = [
 const FLIGHTGO_SERVICE = { courierId: 99004, serviceCode: 'FLIGHTGO', name: 'FlightGo Express' }
 const DILLIKING_SERVICE = { courierId: 99005, serviceCode: 'DILLIKING', name: 'Dilliking International' }
 const M5C_SERVICE = { courierId: 99006, serviceCode: 'M5C', name: 'M5C Logistics' }
+const DASHMESH_SERVICE = { courierId: 99007, serviceCode: 'DASHMESH', name: 'Dashmesh Express' }
 const DEFAULT_B2C_ZONES = [
   { id: 'b2c-local', code: 'A', name: 'Local', description: 'Same city / nearby pincode cluster', business_type: 'b2c', is_active: true },
   { id: 'b2c-state', code: 'B', name: 'Within State', description: 'Pickup and delivery in the same state', business_type: 'b2c', is_active: true },
@@ -399,6 +402,39 @@ const defaultM5CB2BMatrixRates = () => {
   }))))
 }
 
+const DASHMESH_B2C_RATES = { Canada: 1550, 'United States': 1450, Europe: 1750, Australia: 1850, 'New Zealand': 1950 }
+const DASHMESH_B2C_EXTRA = { Canada: 620, 'United States': 580, Europe: 700, Australia: 740, 'New Zealand': 780 }
+const DASHMESH_B2B_RATES = { Canada: 3100, 'United States': 2900, Europe: 3500, Australia: 3700, 'New Zealand': 3900 }
+const DASHMESH_RATE_NOTE = 'Editable PunjabShip selling rate. Dashmesh Express provides live services, AWB booking and tracking, but its documented API does not provide a rate endpoint.'
+const defaultDashmeshRates = () => [{
+  id: 'rate-dashmesh-b2c', plan_id: 'starter-b2c', businessType: 'b2c',
+  courier_id: DASHMESH_SERVICE.courierId, courier_name: DASHMESH_SERVICE.name, service_provider: 'dashmesh',
+  service_code: DASHMESH_SERVICE.serviceCode, mode: 'air', min_weight: 0.5, cod_charges: 0, cod_percent: 0,
+  other_charges: 0, is_active: true, rate_note: DASHMESH_RATE_NOTE,
+  rates: Object.fromEntries(Object.entries(DASHMESH_B2C_RATES).map(([zone, forward]) => [zone, { forward, rto: 0 }])),
+  zone_slabs: Object.fromEntries(Object.entries(DASHMESH_B2C_RATES).map(([zone, forward]) => [zone, makeSlab(forward, 0, DASHMESH_B2C_EXTRA[zone], 0)])),
+}, {
+  id: 'rate-dashmesh-b2b', plan_id: 'starter-b2b', businessType: 'b2b',
+  courier_id: DASHMESH_SERVICE.courierId, courier_name: DASHMESH_SERVICE.name, service_provider: 'dashmesh',
+  service_code: DASHMESH_SERVICE.serviceCode, mode: 'air', min_weight: 0.5, cod_charges: 0, cod_percent: 0,
+  other_charges: 0, is_active: true, rate_note: DASHMESH_RATE_NOTE,
+  rates: Object.fromEntries(Object.entries(DASHMESH_B2B_RATES).map(([zone, forward_per_kg]) => [zone, { forward_per_kg, rto_per_kg: 0, min_weight: 0.5 }])),
+}]
+
+const defaultDashmeshB2BMatrixRates = () => {
+  const origins = DEFAULT_B2B_ZONES.filter((zone) => zone.country === 'India')
+  const destinations = DEFAULT_B2B_ZONES.filter((zone) => Object.hasOwn(DASHMESH_B2B_RATES, zone.name))
+  const planIds = [...new Set(['starter-b2b', ...(state?.plans || []).filter((plan) => String(plan.business_type || '').toLowerCase() === 'b2b').map((plan) => String(plan.id))])]
+  return planIds.flatMap((planId) => origins.flatMap((origin) => destinations.map((destination) => ({
+    id: `dashmesh-b2b-rate-${planId}-${origin.code.toLowerCase()}-${destination.code.toLowerCase()}`,
+    originZoneId: origin.id, origin_zone_id: origin.id, destinationZoneId: destination.id, destination_zone_id: destination.id,
+    courier_id: DASHMESH_SERVICE.courierId, courier_name: DASHMESH_SERVICE.name, service_provider: 'dashmesh', service_code: DASHMESH_SERVICE.serviceCode, plan_id: planId,
+    ratePerKg: DASHMESH_B2B_RATES[destination.name], rate_per_kg: DASHMESH_B2B_RATES[destination.name],
+    min_charge: DASHMESH_B2B_RATES[destination.name] * 0.5, min_charge_weight: 0.5, volumetric_factor: 5000, is_active: true,
+    rate_note: DASHMESH_RATE_NOTE,
+  }))))
+}
+
 // Editable starting rates for the administrator's first live shipment check.
 // They are PunjabShip-set estimates, not an SME tariff or carrier quote.
 const defaultSMEDemoRates = () => [
@@ -572,7 +608,7 @@ const defaultState = {
   },
   manualCouriers: [defaultManualCourier()],
   zones: [...DEFAULT_B2C_ZONES, ...DEFAULT_B2B_ZONES],
-  shippingRates: [defaultB2cRate(), defaultB2bRate(), ...defaultSkylinkRates(), ...defaultFlightGoRates(), ...defaultDillikingRates()],
+  shippingRates: [defaultB2cRate(), defaultB2bRate(), ...defaultSkylinkRates(), ...defaultFlightGoRates(), ...defaultDillikingRates(), ...defaultDashmeshRates()],
   b2bZoneRates: defaultB2bZoneRates(),
   b2bAdditionalCharges: [],
   zoneMappings: [],
@@ -711,7 +747,7 @@ for (let index = 0; index < state.zones.length; index += 1) {
     stateNeedsSave = true
   }
 }
-for (const defaultRate of [defaultB2cRate(), defaultB2bRate(), ...defaultSkylinkRates(), ...defaultFlightGoRates(), ...defaultDillikingRates(), ...defaultM5CRates()]) {
+for (const defaultRate of [defaultB2cRate(), defaultB2bRate(), ...defaultSkylinkRates(), ...defaultFlightGoRates(), ...defaultDillikingRates(), ...defaultM5CRates(), ...defaultDashmeshRates()]) {
   const existingRate = state.shippingRates.find((item) => item.id === defaultRate.id)
   if (!existingRate) {
     state.shippingRates.push(defaultRate)
@@ -779,6 +815,12 @@ for (const rate of defaultDillikingB2BMatrixRates()) {
   }
 }
 for (const rate of defaultM5CB2BMatrixRates()) {
+  if (!state.b2bZoneRates.some((item) => item.id === rate.id)) {
+    state.b2bZoneRates.push(rate)
+    stateNeedsSave = true
+  }
+}
+for (const rate of defaultDashmeshB2BMatrixRates()) {
   if (!state.b2bZoneRates.some((item) => item.id === rate.id)) {
     state.b2bZoneRates.push(rate)
     stateNeedsSave = true
@@ -1696,6 +1738,28 @@ const getM5CIntegrationReadiness = () => {
       : 'Add and verify the M5C account code, username, password and access key.',
   }
 }
+const getDashmeshIntegrationReadiness = () => {
+  const configured = dashmeshCourier.isConfigured()
+  return {
+    configured, bookingReady: configured,
+    status: configured ? 'Production connected' : 'Setup needed',
+    note: configured
+      ? 'Dashmesh live services, DHL OTP, international AWB booking and tracking are connected.'
+      : 'Add and verify the Dashmesh account code, API username and password.',
+  }
+}
+const dashmeshServicesForCountry = async (countryCode) => {
+  const code = normalizeCountryCode(countryCode)
+  const services = await dashmeshCourier.listServices()
+  return services.filter((service) => {
+    const name = String(service.code || '').toUpperCase()
+    if (name.includes('SELF_DOMESTIC')) return code === 'IN'
+    if (name.includes('CANADA')) return code === 'CA'
+    if (name.includes('UK_') || name.endsWith('_UK')) return code === 'GB'
+    if (name.includes('IMPORT')) return false
+    return code !== 'IN'
+  })
+}
 const m5cQuotesFor = async (body) => {
   const shipmentType = normalizeBusinessType(body.shipment_type || body.shipmentType)
   const origin = String(body.origin || body.pickupPincode || body.pickup_pincode || '')
@@ -1790,6 +1854,120 @@ const createM5CShipmentOrder = async (seller, normalizedBody, type) => {
     provider_response: { status: providerResult.status, description: providerResult.description, awb: providerResult.awb },
     m5c_booking_status: booked ? 'booked' : 'accepted_pending_awb', buyer_name: normalizedBody.consignee?.name || '',
     buyer_phone: normalizedBody.consignee?.phone || '', customer_name: normalizedBody.consignee?.name || '', customer_phone: normalizedBody.consignee?.phone || '',
+    created_at: now, updated_at: now,
+  }
+  state.orders.unshift(order)
+  await stateStore.save(state)
+  return order
+}
+const dashmeshKycForSeller = async (seller) => {
+  const kyc = seller?.domesticKyc || {}
+  const candidates = [
+    { type: 'GSTIN', number: kyc.gstin || seller?.companyInfo?.gstNumber, key: kyc.gstCertificateUrl, filename: kyc.gstCertificateOriginalName || 'gst-certificate.pdf' },
+    { type: 'PAN Number', number: kyc.panNumber, key: kyc.businessPanUrl || kyc.panCardUrl, filename: kyc.businessPanOriginalName || kyc.panCardOriginalName || 'pan-card.pdf' },
+  ]
+  const selected = candidates.find((item) => item.number && item.key)
+  if (!selected) throw Object.assign(new Error('Upload and verify a GST certificate or PAN card with its number before Dashmesh booking.'), { statusCode: 400 })
+  if (!isStorageConfigured()) throw Object.assign(new Error('PunjabShip document storage must be configured for Dashmesh KYC upload.'), { statusCode: 503 })
+  if (!isPunjabShipKey(selected.key) || !isOwnerKey(selected.key, seller.id)) throw Object.assign(new Error('The selected KYC file is not a valid PunjabShip-owned document.'), { statusCode: 400 })
+  const document = await getObjectBuffer(selected.key)
+  if (!document.length) throw Object.assign(new Error('The selected KYC document is empty.'), { statusCode: 400 })
+  return { type: selected.type, number: selected.number, filename: selected.filename, filedata: document.toString('base64') }
+}
+const dashmeshQuotesFor = async (body) => {
+  const shipmentType = normalizeBusinessType(body.shipment_type || body.shipmentType)
+  const origin = String(body.origin || body.pickupPincode || body.pickup_pincode || '')
+  const destination = String(body.destination || body.deliveryPincode || body.delivery_pincode || '')
+  const destinationCountryCode = destinationCountryCodeFor(body, destination)
+  if (!['b2b', 'b2c'].includes(shipmentType) || destinationCountryCode === 'IN') return []
+  const services = await dashmeshServicesForCountry(destinationCountryCode)
+  if (!services.length) return []
+  const rate = state.shippingRates.find((item) => (
+    Number(item.courier_id) === DASHMESH_SERVICE.courierId && normalizeBusinessType(item.businessType) === shipmentType && item.is_active === true &&
+    (!body.plan_id || String(item.plan_id) === String(body.plan_id))
+  )) || state.shippingRates.find((item) => Number(item.courier_id) === DASHMESH_SERVICE.courierId && normalizeBusinessType(item.businessType) === shipmentType && item.is_active === true)
+  const destinationZone = zoneForShipmentDestination(shipmentType, destination, destinationCountryCode)
+  if (!rate || !destinationZone) return []
+  const weightKg = Math.max(Number(body.weight || 0) / 1000, Number(rate.min_weight || 0.5))
+  let freight = shipmentType === 'b2c' ? calculateB2cFreight(rate, destinationZone.name, weightKg) : null
+  if (shipmentType === 'b2b') {
+    const originCountryCode = normalizeCountryCode(body.pickupCountryCode || body.pickup_country_code || 'IN')
+    const originZone = originCountryCode === 'IN' ? b2bZoneFor(origin) : zoneForCountry('b2b', originCountryCode, origin)
+    const matrixRate = originZone ? state.b2bZoneRates.find((item) => (
+      String(item.originZoneId || item.origin_zone_id) === String(originZone.id) && String(item.destinationZoneId || item.destination_zone_id) === String(destinationZone.id) &&
+      Number(item.courier_id) === DASHMESH_SERVICE.courierId && (!rate.plan_id || !item.plan_id || String(item.plan_id) === String(rate.plan_id))
+    )) : null
+    const perKg = Number(matrixRate?.rate_per_kg ?? matrixRate?.ratePerKg ?? rate.rates?.[destinationZone.name]?.forward_per_kg ?? 0)
+    freight = weightKg * perKg
+  }
+  if (!Number.isFinite(freight) || freight <= 0) return []
+  const prepaid = String(body.payment_type || (Number(body.cod) ? 'cod' : 'prepaid')).toLowerCase() !== 'cod'
+  const beforeGst = Number((freight + Number(rate.other_charges || 0)).toFixed(2))
+  const gst = Number((beforeGst * 0.18).toFixed(2))
+  const total = Number((beforeGst + gst).toFixed(2))
+  const readiness = getDashmeshIntegrationReadiness()
+  const canBook = readiness.bookingReady && prepaid
+  return services.map((service, index) => ({
+    id: DASHMESH_SERVICE.courierId + index, courier_id: DASHMESH_SERVICE.courierId,
+    name: `${DASHMESH_SERVICE.name} - ${service.code}`, displayName: `${DASHMESH_SERVICE.name} - ${service.code}`,
+    integration_type: 'dashmesh', serviceProvider: 'dashmesh', service: service.code, service_code: service.code, mode: 'air',
+    courier_option_key: `dashmesh:${encodeURIComponent(service.code)}`,
+    rate: Number(freight.toFixed(2)), courier_cost_estimate: total, chargeable_weight: Number((weightKg * 1000).toFixed(0)),
+    other_charges: Number(rate.other_charges || 0), total_charges_without_gst: beforeGst, gst_percent: 18, gst_amount: gst,
+    total_charges_with_gst: total, total_charges: total, wallet_debit_amount: total,
+    booking_available: canBook, can_book: canBook,
+    booking_blocked_reason: canBook ? null : !prepaid ? 'Dashmesh international booking supports prepaid shipments only.' : readiness.note,
+    rate_status: 'admin_rate', rate_note: rate.rate_note,
+    approxZone: { id: destinationZone.id, code: destinationZone.code, name: destinationZone.name, country: countryNameFromCode(destinationCountryCode), countries: normalizeZoneCountries(destinationZone) },
+    zone_id: destinationZone.id,
+    provider_serviceability: { provider: DASHMESH_SERVICE.name, network: service.network, service: service.code, service_code: service.code, booking_available: canBook, can_book: canBook },
+  }))
+}
+const createDashmeshShipmentOrder = async (seller, normalizedBody, type) => {
+  if (!dashmeshCourier.isBookingReady()) throw Object.assign(new Error('Dashmesh production credentials must be configured by an administrator before booking.'), { statusCode: 503 })
+  if (String(normalizedBody.payment_type || normalizedBody.order_type || 'prepaid').toLowerCase() === 'cod') throw Object.assign(new Error('Dashmesh international booking supports prepaid shipments only.'), { statusCode: 400 })
+  if (state.orders.some((order) => String(order.order_number) === String(normalizedBody.order_number))) throw Object.assign(new Error('Order number already exists.'), { statusCode: 409 })
+  const destinationCode = normalizeCountryCode(normalizedBody.consignee?.country_code || normalizedBody.country_code)
+  const optionKey = String(normalizedBody.courier_option_key || '')
+  let serviceCode = ''
+  try { serviceCode = decodeURIComponent(optionKey.startsWith('dashmesh:') ? optionKey.slice('dashmesh:'.length) : '') } catch { serviceCode = '' }
+  const services = await dashmeshServicesForCountry(destinationCode)
+  if (!services.some((service) => service.code === serviceCode)) throw Object.assign(new Error('The selected Dashmesh service is no longer valid for this destination. Refresh courier rates and select again.'), { statusCode: 409 })
+  const selectedPickup = (state.pickupAddresses[seller.id] || []).find((address) => String(address.pickupId || address.id) === String(normalizedBody.pickup_location_id || ''))
+  const sourcePickup = { ...(selectedPickup?.pickup || {}), ...(normalizedBody.pickup || {}) }
+  const firstBox = normalizedBody.boxes?.[0] || {}
+  const boxQuantity = Math.max(1, Number(firstBox.quantity || 1))
+  const b2bWeightGrams = (normalizedBody.boxes || []).reduce((sum, box) => sum + Number(box.weightKg || 0) * Math.max(1, Number(box.quantity || 1)) * 1000, 0)
+  const providerOrder = {
+    ...normalizedBody,
+    package_weight: Number(normalizedBody.package_weight || b2bWeightGrams),
+    package_length: Number(normalizedBody.package_length || firstBox.lengthCm),
+    package_breadth: Number(normalizedBody.package_breadth || firstBox.breadthCm),
+    package_height: Number(normalizedBody.package_height || firstBox.heightCm),
+    order_items: Array.isArray(normalizedBody.order_items) && normalizedBody.order_items.length ? normalizedBody.order_items : [{
+      name: normalizedBody.product_description || 'Commercial goods', qty: boxQuantity,
+      price: Number(normalizedBody.invoice_value || 0) / boxQuantity, hsn: normalizedBody.hsn_code || '',
+    }],
+    pickup: {
+      ...sourcePickup, name: sourcePickup.name || sourcePickup.contactName, phone: sourcePickup.phone || sourcePickup.contactPhone || sourcePickup.contactNumber,
+      email: sourcePickup.email || seller.email, warehouse_name: sourcePickup.warehouse_name || sourcePickup.addressNickname || seller.companyInfo?.businessName,
+      address: sourcePickup.address || sourcePickup.address_line_1 || sourcePickup.addressLine1,
+      address_line_2: sourcePickup.address_line_2 || sourcePickup.addressLine2 || sourcePickup.locality || sourcePickup.city,
+      pincode: sourcePickup.pincode || sourcePickup.zip_code,
+    },
+    __seller: seller, __dashmeshKyc: await dashmeshKycForSeller(seller),
+  }
+  const providerResult = await dashmeshCourier.createShipment(providerOrder, serviceCode)
+  const now = new Date().toISOString()
+  const order = {
+    ...normalizedBody, id: `dashmesh-${randomUUID()}`, order_id: normalizedBody.order_number, user_id: seller.id, type,
+    integration_type: 'dashmesh', courier_partner: DASHMESH_SERVICE.name, courier_id: DASHMESH_SERVICE.courierId,
+    awb_number: providerResult.awb, label_url: providerResult.labelUrl || null, invoice_link: providerResult.invoiceUrl || null,
+    status: 'shipment_created', order_status: 'shipment_created', provider: 'dashmesh', provider_service: serviceCode,
+    provider_last_status: 'Shipment created', provider_response: { awb: providerResult.awb, trackingNumber: providerResult.trackingNumber, destination: providerResult.destination, chargeableWeight: providerResult.chargeableWeight, totalCharges: providerResult.totalCharges },
+    dashmesh_tracking_number: providerResult.trackingNumber, dashmesh_booking_status: 'booked',
+    buyer_name: normalizedBody.consignee?.name || '', buyer_phone: normalizedBody.consignee?.phone || '',
+    customer_name: normalizedBody.consignee?.name || '', customer_phone: normalizedBody.consignee?.phone || '',
     created_at: now, updated_at: now,
   }
   state.orders.unshift(order)
@@ -2104,7 +2282,7 @@ http.createServer(async (req, res) => {
       : JSON.parse(raw.toString('utf8'))
     console.log(req.method, path)
 
-    if (path === '' || path === '/api/health') return send({ success: true, mode: 'punjabship-demo-api', storage: stateStore.mode, integrations: { shipglobal: { configured: shipGlobal.isConfigured(), service: SHIPGLOBAL_SERVICE }, smecourier: { configured: smeCourier.isConfigured(), service: smeCourier.serviceCode }, skylink: { configured: skylinkCourier.isConfigured(), bookingReady: skylinkCourier.isBookingReady() }, flightgo: { configured: flightGoCourier.isConfigured(), bookingReady: flightGoCourier.isBookingReady(), environment: flightGoCourier.defaults.environment }, dilliking: { configured: dillikingCourier.isConfigured(), bookingReady: getDillikingIntegrationReadiness().bookingReady, environment: dillikingCourier.defaults.environment }, m5c: { configured: m5cCourier.isConfigured(), bookingReady: m5cCourier.isBookingReady() }, email: mailStatus(), objectStorage: storageStatus() } })
+    if (path === '' || path === '/api/health') return send({ success: true, mode: 'punjabship-demo-api', storage: stateStore.mode, integrations: { shipglobal: { configured: shipGlobal.isConfigured(), service: SHIPGLOBAL_SERVICE }, smecourier: { configured: smeCourier.isConfigured(), service: smeCourier.serviceCode }, skylink: { configured: skylinkCourier.isConfigured(), bookingReady: skylinkCourier.isBookingReady() }, flightgo: { configured: flightGoCourier.isConfigured(), bookingReady: flightGoCourier.isBookingReady(), environment: flightGoCourier.defaults.environment }, dilliking: { configured: dillikingCourier.isConfigured(), bookingReady: getDillikingIntegrationReadiness().bookingReady, environment: dillikingCourier.defaults.environment }, m5c: { configured: m5cCourier.isConfigured(), bookingReady: m5cCourier.isBookingReady() }, dashmesh: { configured: dashmeshCourier.isConfigured(), bookingReady: dashmeshCourier.isBookingReady() }, email: mailStatus(), objectStorage: storageStatus() } })
     if (path === '/api/auth/request-otp' && req.method === 'POST') {
       const email = String(body.email || '').trim().toLowerCase()
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return send({ error: 'Enter a valid email address.' }, 400)
@@ -2591,6 +2769,30 @@ http.createServer(async (req, res) => {
         return send({ success: true, message: 'M5C production credentials verified and saved securely.', data: getM5CIntegrationReadiness() })
       } catch (error) {
         return send({ success: false, message: error.message || 'Could not configure M5C.' }, error.statusCode || 502)
+      }
+    }
+    if (path === '/api/admin/integrations/dashmesh/status' && req.method === 'GET') {
+      if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
+      const readiness = getDashmeshIntegrationReadiness()
+      let services = []
+      let countries = []
+      if (readiness.configured) {
+        try { [services, countries] = await Promise.all([dashmeshCourier.listServices(), dashmeshCourier.listCountries()]) } catch { /* provider status remains available during a temporary outage */ }
+      }
+      return send({ success: true, data: { provider: DASHMESH_SERVICE.name, ...readiness, liveBookingEnabled: readiness.bookingReady, apiBaseUrl: dashmeshCourier.apiBaseUrl, credentialsSource: 'server_environment', settings: dashmeshCourier.defaults, services, countryCount: countries.length } })
+    }
+    if (path === '/api/admin/integrations/dashmesh/credentials' && req.method === 'POST') {
+      if (!isAdminRequest(req)) return send({ success: false, message: 'Administrator authentication required.' }, 401)
+      try {
+        await dashmeshCourier.configure({
+          accountCode: body.accountCode, username: body.username, password: body.password, baseUrl: body.baseUrl,
+          defaultService: body.defaultService, goodsType: body.goodsType, packageType: body.packageType,
+          currencyCode: body.currencyCode, termsOfSale: body.termsOfSale, reasonForExport: body.reasonForExport,
+          dutyTax: body.dutyTax, csbType: body.csbType,
+        })
+        return send({ success: true, message: 'Dashmesh Express production credentials verified and saved securely.', data: getDashmeshIntegrationReadiness() })
+      } catch (error) {
+        return send({ success: false, message: error.message || 'Could not configure Dashmesh Express.' }, error.statusCode || 502)
       }
     }
     const adminKycMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/kyc$/)
@@ -3436,6 +3638,11 @@ http.createServer(async (req, res) => {
           serviceCode: M5C_SERVICE.serviceCode, serviceProvider: 'm5c', service_provider: 'm5c', mode: 'air',
           isEnabled: m5cReadiness.bookingReady, businessType: ['b2c', 'b2b'], isIntegration: true, directB2bBookingUnavailable: false,
           integrationConfigured: m5cReadiness.configured, integrationReady: m5cReadiness.bookingReady, integrationStatus: m5cReadiness.status, integrationNote: m5cReadiness.note })
+        const dashmeshReadiness = getDashmeshIntegrationReadiness()
+        couriers.push({ id: DASHMESH_SERVICE.courierId, courierId: DASHMESH_SERVICE.courierId, name: DASHMESH_SERVICE.name, displayName: DASHMESH_SERVICE.name,
+          serviceCode: DASHMESH_SERVICE.serviceCode, serviceProvider: 'dashmesh', service_provider: 'dashmesh', mode: 'air',
+          isEnabled: dashmeshReadiness.bookingReady, businessType: ['b2c', 'b2b'], isIntegration: true, directB2bBookingUnavailable: false,
+          integrationConfigured: dashmeshReadiness.configured, integrationReady: dashmeshReadiness.bookingReady, integrationStatus: dashmeshReadiness.status, integrationNote: dashmeshReadiness.note })
       }
       const provider = String(requestUrl.searchParams.get('serviceProvider') || '').trim().toLowerCase()
       const search = String(requestUrl.searchParams.get('search') || '').trim().toLowerCase()
@@ -3449,6 +3656,7 @@ http.createServer(async (req, res) => {
       const flightGoReadiness = getFlightGoIntegrationReadiness()
       const dillikingReadiness = getDillikingIntegrationReadiness()
       const m5cReadiness = getM5CIntegrationReadiness()
+      const dashmeshReadiness = getDashmeshIntegrationReadiness()
       return send({ success: true, data: [{
         serviceProvider: 'smecourier', displayName: 'SME Courier • FedEx Direct', totalCouriers: 1,
         enabledCouriers: readiness.bookingReady ? 1 : 0, isEnabled: readiness.bookingReady,
@@ -3469,6 +3677,10 @@ http.createServer(async (req, res) => {
         serviceProvider: 'm5c', displayName: M5C_SERVICE.name, totalCouriers: 1,
         enabledCouriers: m5cReadiness.bookingReady ? 1 : 0, isEnabled: m5cReadiness.bookingReady,
         statusLabel: m5cReadiness.status, managedByIntegration: true, note: m5cReadiness.note,
+      }, {
+        serviceProvider: 'dashmesh', displayName: DASHMESH_SERVICE.name, totalCouriers: 1,
+        enabledCouriers: dashmeshReadiness.bookingReady ? 1 : 0, isEnabled: dashmeshReadiness.bookingReady,
+        statusLabel: dashmeshReadiness.status, managedByIntegration: true, note: dashmeshReadiness.note,
       }] })
     }
     if (path === '/api/couriers/full-list' || path === '/api/admin/couriers/list' || path === '/api/couriers/list') {
@@ -3507,6 +3719,11 @@ http.createServer(async (req, res) => {
           serviceCode: M5C_SERVICE.serviceCode, serviceProvider: 'm5c', service_provider: 'm5c', mode: 'air',
           isEnabled: m5cReadiness.bookingReady, businessType: ['b2c', 'b2b'], isIntegration: true, directB2bBookingUnavailable: false,
           integrationConfigured: m5cReadiness.configured, integrationReady: m5cReadiness.bookingReady, integrationStatus: m5cReadiness.status, integrationNote: m5cReadiness.note })
+        const dashmeshReadiness = getDashmeshIntegrationReadiness()
+        couriers.push({ id: DASHMESH_SERVICE.courierId, courierId: DASHMESH_SERVICE.courierId, name: DASHMESH_SERVICE.name, displayName: DASHMESH_SERVICE.name,
+          serviceCode: DASHMESH_SERVICE.serviceCode, serviceProvider: 'dashmesh', service_provider: 'dashmesh', mode: 'air',
+          isEnabled: dashmeshReadiness.bookingReady, businessType: ['b2c', 'b2b'], isIntegration: true, directB2bBookingUnavailable: false,
+          integrationConfigured: dashmeshReadiness.configured, integrationReady: dashmeshReadiness.bookingReady, integrationStatus: dashmeshReadiness.status, integrationNote: dashmeshReadiness.note })
       }
       return send({ success: true, data: couriers })
     }
@@ -3781,7 +3998,41 @@ http.createServer(async (req, res) => {
           m5cQuotes = [{ id: M5C_SERVICE.courierId, courier_id: M5C_SERVICE.courierId, name: M5C_SERVICE.name, displayName: M5C_SERVICE.name, integration_type: 'm5c', serviceProvider: 'm5c', courier_option_key: 'm5c:unavailable', booking_available: false, can_book: false, booking_blocked_reason: error.message || 'M5C services are temporarily unavailable.', provider_serviceability: { provider: M5C_SERVICE.name, booking_available: false, can_book: false } }]
         }
       }
-      return send({ success: true, data: [...manualQuotes, ...(includeShipGlobal ? [courier] : []), ...(includeSME ? [smeOption] : []), ...skylinkQuotes, ...flightGoQuotes, ...dillikingQuotes, ...m5cQuotes] })
+      let dashmeshQuotes = []
+      if (dashmeshCourier.isConfigured()) {
+        try {
+          dashmeshQuotes = await dashmeshQuotesFor({ ...body, shipment_type: path.includes('b2b-rate-quotes') ? 'b2b' : body.shipment_type })
+        } catch (error) {
+          dashmeshQuotes = [{ id: DASHMESH_SERVICE.courierId, courier_id: DASHMESH_SERVICE.courierId, name: DASHMESH_SERVICE.name, displayName: DASHMESH_SERVICE.name, integration_type: 'dashmesh', serviceProvider: 'dashmesh', courier_option_key: 'dashmesh:unavailable', booking_available: false, can_book: false, booking_blocked_reason: error.message || 'Dashmesh services are temporarily unavailable.', provider_serviceability: { provider: DASHMESH_SERVICE.name, booking_available: false, can_book: false } }]
+        }
+      }
+      return send({ success: true, data: [...manualQuotes, ...(includeShipGlobal ? [courier] : []), ...(includeSME ? [smeOption] : []), ...skylinkQuotes, ...flightGoQuotes, ...dillikingQuotes, ...m5cQuotes, ...dashmeshQuotes] })
+    }
+    if (['/api/orders/dashmesh/dhl-otp/send', '/api/orders/dashmesh/dhl-otp/verify'].includes(path) && req.method === 'POST') {
+      const seller = currentSeller(req)
+      if (!seller) return send({ success: false, message: 'Authentication required.' }, 401)
+      if (!dashmeshCourier.isConfigured()) return send({ success: false, message: 'Dashmesh production credentials are not configured.' }, 503)
+      try {
+        const selectedPickup = (state.pickupAddresses[seller.id] || []).find((address) => String(address.pickupId || address.id) === String(body.pickup_location_id || ''))
+        const sourcePickup = { ...(selectedPickup?.pickup || {}), ...(body.pickup || {}) }
+        const providerOrder = {
+          ...body,
+          country_code: normalizeCountryCode(body.consignee?.country_code || body.country_code),
+          consignee: { ...(body.consignee || {}), country_code: normalizeCountryCode(body.consignee?.country_code || body.country_code) },
+          pickup: {
+            ...sourcePickup, name: sourcePickup.name || sourcePickup.contactName,
+            phone: sourcePickup.phone || sourcePickup.contactPhone || sourcePickup.contactNumber,
+            warehouse_name: sourcePickup.warehouse_name || sourcePickup.addressNickname || seller.companyInfo?.businessName,
+          },
+          __seller: seller, __dashmeshKyc: await dashmeshKycForSeller(seller),
+        }
+        const result = path.endsWith('/verify')
+          ? await dashmeshCourier.verifyDhlOtp(providerOrder, body.otp)
+          : await dashmeshCourier.sendDhlOtp(providerOrder)
+        return send({ success: true, message: path.endsWith('/verify') ? 'Dashmesh DHL OTP verified.' : 'Dashmesh DHL OTP sent.', data: result?.Data || result })
+      } catch (error) {
+        return send({ success: false, message: error.message || 'Dashmesh DHL OTP request failed.' }, error.statusCode || 502)
+      }
     }
     if (path === '/api/orders/check-order-number' && req.method === 'GET') {
       const orderNumber = String(requestUrl.searchParams.get('orderNumber') || '').trim().toLowerCase()
@@ -3948,6 +4199,15 @@ http.createServer(async (req, res) => {
           return send({ success: false, message: error.message || 'Could not create the M5C shipment.', missingFields: error.missingFields }, error.statusCode || 502)
         }
       }
+      if (String(normalizedBody.integration_type || '').toLowerCase() === 'dashmesh' || String(normalizedBody.courier_option_key || '').toLowerCase().startsWith('dashmesh:')) {
+        try {
+          const order = await createDashmeshShipmentOrder(seller, normalizedBody, 'b2c')
+          return send({ success: true, message: 'Dashmesh Express shipment created.', shipment: orderForPanels(order) }, 201)
+        } catch (error) {
+          console.error('Dashmesh B2C booking failed:', error)
+          return send({ success: false, message: error.message || 'Could not create the Dashmesh shipment.', missingFields: error.missingFields }, error.statusCode || 502)
+        }
+      }
       if (!isShipGlobalOrder(normalizedBody)) return send({ success: false, message: 'Select ShipGlobal as the courier partner for live booking.' }, 400)
       if (!shipGlobal.isConfigured()) return send({ success: false, message: 'ShipGlobal production credentials are not configured yet.' }, 503)
       if (state.orders.some((order) => String(order.order_number) === String(normalizedBody.order_number))) return send({ success: false, message: 'Order number already exists.' }, 409)
@@ -4003,7 +4263,16 @@ http.createServer(async (req, res) => {
           return send({ success: false, message: error.message || 'Could not create the M5C B2B shipment.', missingFields: error.missingFields }, error.statusCode || 502)
         }
       }
-      if (!isManualCourierOrder(normalizedBody)) return send({ success: false, message: 'Select PunjabShip Manual or M5C Logistics for B2B booking.' }, 400)
+      if (String(normalizedBody.integration_type || '').toLowerCase() === 'dashmesh' || String(normalizedBody.courier_option_key || '').toLowerCase().startsWith('dashmesh:')) {
+        try {
+          const order = await createDashmeshShipmentOrder(seller, normalizedBody, 'b2b')
+          return send({ success: true, message: 'Dashmesh Express B2B shipment created.', shipment: orderForPanels(order) }, 201)
+        } catch (error) {
+          console.error('Dashmesh B2B booking failed:', error)
+          return send({ success: false, message: error.message || 'Could not create the Dashmesh B2B shipment.', missingFields: error.missingFields }, error.statusCode || 502)
+        }
+      }
+      if (!isManualCourierOrder(normalizedBody)) return send({ success: false, message: 'Select PunjabShip Manual, M5C Logistics or Dashmesh Express for B2B booking.' }, 400)
       const { order, shipment } = createManualShipmentOrder(seller, normalizedBody, 'b2b')
       await stateStore.save(state)
       return send({ success: true, message: 'Manual B2B shipment booked.', shipment: orderForPanels(order), manualShipment: shipment }, 201)
@@ -4168,6 +4437,16 @@ http.createServer(async (req, res) => {
             if (!dillikingCourier.isConfigured()) throw Object.assign(new Error('Dilliking credentials are not configured.'), { statusCode: 503 })
             const providerResult = await dillikingCourier.track(order.awb_number || reference)
             tracking = mapDillikingTracking(providerResult, order)
+            order.order_status = tracking.status
+            order.status = tracking.status
+            order.provider_last_status = tracking.shipment_info
+            order.tracking_events = tracking.history
+            order.updated_at = new Date().toISOString()
+            save()
+          } else if (order?.integration_type === 'dashmesh') {
+            if (!dashmeshCourier.isConfigured()) throw Object.assign(new Error('Dashmesh credentials are not configured.'), { statusCode: 503 })
+            const providerResult = await dashmeshCourier.track(order.awb_number || reference)
+            tracking = mapDashmeshTracking(providerResult, order)
             order.order_status = tracking.status
             order.status = tracking.status
             order.provider_last_status = tracking.shipment_info
