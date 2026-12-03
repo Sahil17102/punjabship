@@ -143,8 +143,9 @@ export const createDashmeshClient = ({
         Accept: 'application/json',
         Authorization: `Basic ${Buffer.from(`${settings.username}:${settings.password}`).toString('base64')}`,
         'Content-Type': 'application/x-www-form-urlencoded',
+        grant_type: 'client_credentials',
       },
-      body: new URLSearchParams({ grant_type: 'password' }),
+      body: new URLSearchParams({ grant_type: 'client_credentials' }),
       signal: AbortSignal.timeout(30_000),
     })
     const data = await responseData(response)

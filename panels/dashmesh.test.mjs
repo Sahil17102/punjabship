@@ -34,6 +34,8 @@ test('Dashmesh authenticates, lists services and creates an international shipme
   assert.equal(payload.PackageDetails.PackageDetail[0].ActualWeight, 1)
   assert.equal(payload.AdditionalDetails.ProductDetails[0].Qty, 2)
   assert.match(loginCall.options.headers.Authorization, /^Basic /)
+  assert.equal(loginCall.options.headers.grant_type, 'client_credentials')
+  assert.equal(String(loginCall.options.body), 'grant_type=client_credentials')
   assert.equal(createCall.options.headers.Authorization, 'Bearer token')
 })
 
